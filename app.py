@@ -50,13 +50,17 @@ from textual.widgets import (
 from textual_image.widget import Image as TerminalImage
 
 
-SETTINGS_PATH = Path.home() / ".config" / "nxct" / "settings.json"
+IS_WINDOWS = sys.platform == "win32"
+SETTINGS_PATH = ((Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "NXCT")
+                 if IS_WINDOWS else Path.home() / ".config" / "nxct") / "settings.json"
 LIBRARY_PATH = SETTINGS_PATH.with_name("library.json")
 HYDRA_API = "https://hydra-api-us-east-1.losbroxas.org"
-APP_VERSION = "0.1.9"
+APP_VERSION = "0.1.10"
 RELEASES_API = "https://api.github.com/repos/sxxlxxr/nxct/releases/latest"
 LINUX_ASSET = "nxct-linux-x86_64.tar.gz"
 RQBIT_OPENER = build_opener(ProxyHandler({}))
+# Отпечаток источника меняется при обновлении его JSON; кэшируем свежие значения на 10 минут.
+FINGERPRINT_CACHE: dict[str, tuple[float, str]] = {}
 
 
 @dataclass(frozen=True)
@@ -79,13 +83,13 @@ class DownloadSource:
 
 DEFAULT_SOURCES = (
     DownloadSource("FitGirl", "https://hydralinks.cloud/sources/fitgirl.json", "w4nVajB6",
-                   "a251968f4ffcff43986d1adca686a438312fc26201875e16120ea84b199d2048"),
+                   "aaab8f2ba44f7472dfbbb4eee6b70d9de218fb2fe41b4fd8f6a02b3e2f7660db"),
     DownloadSource("GOG", "https://hydralinks.cloud/sources/gog.json", "penJ2nlG",
-                   "6000be43dd13beb384b74f771f7a4597bee4618478f41b796f4a3992f9658cc1"),
+                   "de91e153d3089175267c05cf1029bbcd80cfa1c32b6ed8d19b64bdcab1fc646b"),
     DownloadSource("onlinefix", "https://hydralinks.cloud/sources/onlinefix.json", "BVnaGLvo",
-                   "fc218d44a284f8ea88bcc62990025a2b5065c9976d0a789c0c313de0be6078c7"),
+                   "296d95bb97e46824b2336db32de38ef22010346159f540b9dcb170e4951d8145"),
     DownloadSource("Xatab", "https://hydralinks.cloud/sources/xatab.json", "8QjOPn2e",
-                   "1241d6c2eb050f5717d5397a468cef7d68c9485e67d217cb88634c01a38c8b80"),
+                   "dabd3547d4b1a217080fe6b36abb52ee7e41febc1b5da68596bba940d7a03c3d"),
     DownloadSource("0xEMPRESS", "https://hydralinks.cloud/sources/empress.json", "xqg1lnV4",
                    "f5499b164808bfe6fed2adc27fdc6362129490e754b5b089a1993522abe22905"),
 )
@@ -225,14 +229,14 @@ def fetch_game_cover(url: str) -> PILImage.Image:
 def bundled_rqbit() -> str | None:
     """Используем комплектный движок, не полагаясь на PATH пользователя."""
     base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-    binary = base / "rqbit"
-    if binary.is_file() and os.access(binary, os.X_OK):
+    binary = base / ("rqbit.exe" if IS_WINDOWS else "rqbit")
+    if binary.is_file() and (IS_WINDOWS or os.access(binary, os.X_OK)):
         return str(binary)
-    return shutil.which("rqbit")
+    return shutil.which("rqbit.exe" if IS_WINDOWS else "rqbit")
 
 
 def bundled_installer() -> Path | None:
-    if not getattr(sys, "frozen", False):
+    if IS_WINDOWS or not getattr(sys, "frozen", False):
         return None
     script = Path(sys.executable).resolve().parent / "install.sh"
     return script if script.is_file() else None
@@ -350,6 +354,27 @@ def register_source(url: str) -> DownloadSource:
             or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", fingerprint)):
         raise ValueError("Источник пока не готов для поиска: нет ID или fingerprint.")
     return DownloadSource(name.strip()[:80], url, source_id, fingerprint.lower())
+
+
+def refresh_source_fingerprints(sources: list[DownloadSource]) -> list[DownloadSource]:
+    """Hydra меняет отпечаток при обновлении JSON источника, поэтому перед поиском берём свежий."""
+    updated = []
+    for source in sources:
+        cached = FINGERPRINT_CACHE.get(source.url)
+        if cached is not None and monotonic() - cached[0] < 600:
+            updated.append(replace(source, fingerprint=cached[1]))
+            continue
+        try:
+            fresh = register_source(source.url)
+        except (HTTPError, URLError, OSError, ValueError, TimeoutError):
+            updated.append(source)
+            continue
+        if fresh.id == source.id:
+            FINGERPRINT_CACHE[source.url] = (monotonic(), fresh.fingerprint)
+            updated.append(replace(source, fingerprint=fresh.fingerprint))
+        else:
+            updated.append(source)
+    return updated
 
 
 def magnet_info_hash(magnet: str) -> str | None:
@@ -1050,10 +1075,13 @@ class CatalogueApp(App):
                 yield DataTable(id="library-games", cursor_type="row", zebra_stripes=True)
                 with Horizontal(id="library-controls"):
                     yield Button("Играть", id="launch-library-game", variant="success", disabled=True)
-                    yield Input(placeholder="Путь к файлу Linux или Windows EXE", id="library-executable", disabled=True)
+                    yield Input(placeholder="Путь к файлу игры" if IS_WINDOWS else "Путь к файлу Linux или Windows EXE",
+                                id="library-executable", disabled=True)
                     yield Button("Сохранить путь", id="save-library-path", disabled=True)
                 yield Static(id="library-status", markup=False)
-                yield Static("EXE запускаются через Wine. Время учитывается, пока NXCT открыт и процесс работает. Steam исключён.", classes="info-note")
+                yield Static("На Windows запуск игр пока недоступен. Steam исключён." if IS_WINDOWS else
+                             "EXE запускаются через Wine. Время учитывается, пока NXCT открыт и процесс работает. Steam исключён.",
+                             classes="info-note")
             with TabPane("1  Поиск", id="search-tab"):
                 yield Label("КАТАЛОГ ИГР", classes="eyebrow")
                 with Horizontal(id="search-controls"):
@@ -1132,11 +1160,14 @@ class CatalogueApp(App):
                     yield Button("Сохранить настройки", id="save-settings", variant="success")
                     yield Static(id="settings-status", markup=False)
                     yield Label("ОБНОВЛЕНИЯ", classes="eyebrow")
-                    yield Static(f"Установлена версия NXCT {APP_VERSION}. Проверка — только по нажатию.",
-                                 classes="section-intro")
-                    yield Button("Проверить обновления", id="check-updates")
+                    yield Static(f"Установлена версия NXCT {APP_VERSION}. " +
+                                 ("Обновление — повторным запуском команды PowerShell." if IS_WINDOWS else
+                                  "Проверка — только по нажатию."),
+                                  classes="section-intro")
+                    yield Button("Проверить обновления", id="check-updates", disabled=IS_WINDOWS)
                     with Horizontal(id="update-status-row"):
-                        yield Static("", id="update-status", markup=False)
+                        yield Static("На Windows обновление: повторно запустите команду установки PowerShell."
+                                     if IS_WINDOWS else "", id="update-status", markup=False)
                         yield LoadingIndicator(id="update-loading")
                     yield Button("Установить обновление", id="install-update", variant="success", disabled=True)
                     yield Label("КОНФИДЕНЦИАЛЬНОСТЬ", classes="eyebrow")
@@ -1288,7 +1319,8 @@ class CatalogueApp(App):
         executable.value = game.executable if game else ""
         self.query_one("#save-library-path", Button).disabled = game is None
         self.query_one("#remove-library-game", Button).disabled = game is None or game.location in self.running_games
-        self.query_one("#launch-library-game", Button).disabled = game is None or game.location in self.running_games
+        self.query_one("#launch-library-game", Button).disabled = (IS_WINDOWS or game is None
+                                                                  or game.location in self.running_games)
 
     @on(DataTable.RowHighlighted, "#library-games")
     def library_highlighted(self) -> None:
@@ -1357,6 +1389,9 @@ class CatalogueApp(App):
 
     @on(Button.Pressed, "#launch-library-game")
     def launch_library_game(self) -> None:
+        if IS_WINDOWS:
+            self.query_one("#library-status", Static).update("На Windows запуск игр пока недоступен.")
+            return
         game = self.selected_library_game()
         if game is None or game.location in self.running_games:
             return
@@ -1405,9 +1440,13 @@ class CatalogueApp(App):
 
     @on(Button.Pressed, "#check-updates")
     def request_update_check(self) -> None:
+        if IS_WINDOWS:
+            return
         self.run_worker(self.check_updates(), group="release-check", exclusive=True)
 
     async def check_updates(self) -> None:
+        if IS_WINDOWS:
+            return
         button = self.query_one("#check-updates", Button)
         status = self.query_one("#update-status", Static)
         install = self.query_one("#install-update", Button)
@@ -1438,6 +1477,8 @@ class CatalogueApp(App):
 
     @on(Button.Pressed, "#install-update")
     def request_install_update(self) -> None:
+        if IS_WINDOWS:
+            return
         version = self.available_update
         if version is None or bundled_installer() is None:
             return
@@ -1515,8 +1556,8 @@ class CatalogueApp(App):
     def request_add_source(self) -> None:
         url = self.query_one("#source-url", Input).value.strip()
         status = self.query_one("#source-status", Static)
-        if any(source.url == url for source in self.settings.sources):
-            status.update("Этот URL уже добавлен.")
+        if not url:
+            status.update("Укажите HTTPS-ссылку на JSON источника Hydra.")
             return
         self.run_worker(self.add_source(url), group="register-source", exclusive=True)
 
@@ -1527,8 +1568,17 @@ class CatalogueApp(App):
         status.update("Регистрирую источник через API Hydra…")
         try:
             source = await asyncio.to_thread(register_source, url)
-            if any(existing.id == source.id for existing in self.settings.sources):
-                status.update("Этот источник уже подключён.")
+            existing = next((item for item in self.settings.sources if item.id == source.id), None)
+            if existing is not None:
+                if existing.fingerprint == source.fingerprint:
+                    status.update(f"Источник «{source.name}» уже подключён и актуален.")
+                    return
+                merged = [source if item.id == source.id else item for item in self.settings.sources]
+                await asyncio.to_thread(write_settings, replace(self.settings, sources=merged))
+                self.settings = replace(self.settings, sources=merged)
+                self.refresh_sources()
+                status.update(f"Обновлён источник: {source.name}. Отпечаток синхронизирован.")
+                self.query_one("#source-url", Input).value = ""
                 return
             if len(self.settings.sources) >= 30:
                 raise ValueError("Максимум 30 источников.")
@@ -1567,8 +1617,24 @@ class CatalogueApp(App):
             self.query_one("#result-status", Static).update("Сначала добавьте источник во вкладке «Источники».")
             return
         query = self.query_one("#search-input", Input).value.strip()
-        self.run_worker(self.load_remote_page(1, query, sources, selected),
+        self.run_worker(self.start_remote_search(query, sources, selected),
                         group="remote-search", exclusive=True)
+
+    async def start_remote_search(self, query: str, sources: list[DownloadSource],
+                                  selected: str) -> None:
+        """Обновляем отпечатки источников перед поиском: Hydra меняет их при обновлении JSON."""
+        self.query_one("#result-status", Static).update("Обновляю источники…")
+        refreshed = await asyncio.to_thread(refresh_source_fingerprints, sources)
+        if refreshed != sources:
+            current = {source.id: source for source in refreshed}
+            merged = [current.get(source.id, source) for source in self.settings.sources]
+            try:
+                await asyncio.to_thread(write_settings, replace(self.settings, sources=merged))
+                self.settings = replace(self.settings, sources=merged)
+            except OSError:
+                pass
+            sources = [current.get(source.id, source) for source in sources]
+        await self.load_remote_page(1, query, sources, selected)
 
     @on(Button.Pressed, "#remote-prev")
     def previous_remote_page(self) -> None:
@@ -1791,13 +1857,16 @@ class CatalogueApp(App):
             entry.token = secrets.token_urlsafe(32)
             env = os.environ.copy()
             env["RQBIT_HTTP_BASIC_AUTH_USERPASS"] = f"nxct:{entry.token}"
-            entry.process = subprocess.Popen([
-                binary, "--disable-dht-persistence", "--disable-upnp-port-forward",
-                "--disable-lsd", "--umask", "077", "--listen-port", str(peer_port),
-                "--http-api-listen-addr", f"127.0.0.1:{port}",
-                "server", "start", "--disable-persistence", str(entry.destination),
-            ], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, start_new_session=True)
+            command = [binary, "--disable-dht-persistence", "--disable-upnp-port-forward", "--disable-lsd"]
+            if not IS_WINDOWS:
+                command.extend(("--umask", "077"))
+            command.extend(("--listen-port", str(peer_port), "--http-api-listen-addr", f"127.0.0.1:{port}",
+                            "server", "start", "--disable-persistence", str(entry.destination)))
+            process_options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else
+                               {"start_new_session": True})
+            entry.process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             **process_options)
             await asyncio.to_thread(wait_for_rqbit, entry)
             if self.torrent_closing:
                 await self.stop_rqbit_process(entry)
